@@ -360,6 +360,23 @@ func (s *SessionHandler) effectiveHardTimeout() time.Duration {
 	return responseHardTimeout
 }
 
+func resolveWaitResult(ctx context.Context, resp *IncomingRPCMessage, ok bool) (*IncomingRPCMessage, error) {
+	explicitCancel := errors.Is(ctx.Err(), context.Canceled)
+	if !ok {
+		if explicitCancel || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
+		}
+		return nil, ErrConnectionClosed
+	}
+	if resp != nil && resp.payloadErr != nil {
+		if explicitCancel {
+			return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
+		}
+		return nil, resp.payloadErr
+	}
+	return resp, nil
+}
+
 func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, ch chan *IncomingRPCMessage, userInitiated bool) (*IncomingRPCMessage, error) {
 	timeout := s.effectiveHardTimeout()
 	hardTimer := time.NewTimer(timeout)
@@ -376,33 +393,13 @@ func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, 
 	for {
 		select {
 		case resp, ok := <-ch:
-			if !ok {
-				return nil, ErrConnectionClosed
-			}
-			if resp != nil && resp.payloadErr != nil {
-				return nil, resp.payloadErr
-			}
-			return resp, nil
+			return resolveWaitResult(ctx, resp, ok)
 		case <-ctx.Done():
 			payloadErr, claimed := s.cancelResponseForTimeout(requestID, ch)
 			if !claimed {
 				select {
 				case resp, ok := <-ch:
-					if !ok {
-						if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-							return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
-						}
-						return nil, ErrConnectionClosed
-					}
-					if resp != nil && resp.payloadErr != nil {
-						if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-							return nil, resp.payloadErr
-						}
-						return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
-					}
-					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-						return resp, nil
-					}
+					return resolveWaitResult(ctx, resp, ok)
 				default:
 				}
 			}
@@ -424,20 +421,26 @@ func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, 
 		case <-hardTimer.C:
 			payloadErr, claimed := s.cancelResponseForTimeout(requestID, ch)
 			if !claimed {
+				// A claimed waiter already placed its response or close onto
+				// the 1-buffered channel under responseWaitersLock; drain
+				// non-blockingly first so a simultaneously ready ctx.Done()
+				// cannot discard a buffered ResponsePayloadError.
 				select {
 				case resp, ok := <-ch:
-					if !ok {
-						return nil, ErrConnectionClosed
-					}
-					if resp != nil && resp.payloadErr != nil {
-						return nil, resp.payloadErr
-					}
-					return resp, nil
+					return resolveWaitResult(ctx, resp, ok)
+				default:
+				}
+				select {
+				case resp, ok := <-ch:
+					return resolveWaitResult(ctx, resp, ok)
 				case <-ctx.Done():
 					return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
 				}
 			}
 			if payloadErr != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
+				}
 				return nil, payloadErr
 			}
 			return nil, fmt.Errorf("%w in %s", ErrPhoneNotResponding, timeout)

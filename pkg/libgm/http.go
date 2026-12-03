@@ -115,6 +115,14 @@ func typedHTTPResponse[T proto.Message](resp *http.Response, err error) (parsed 
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		// Surface HTTP 401 immediately without blocking on an optional error
+		// body: if the relay sends 401 headers and stalls the body, waiting on
+		// io.ReadAll can outlive a probe/request deadline and mask credential
+		// expiry as a timeout.
+		retErr = events.HTTPError{Resp: resp}
+		return
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {

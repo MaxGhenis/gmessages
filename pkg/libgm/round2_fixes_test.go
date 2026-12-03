@@ -211,31 +211,140 @@ func TestRelayRetryExpiryReturnsTypedHTTPError(t *testing.T) {
 	}
 }
 
-// P1 regression: HTTP 401 headers followed by a stalled/truncated body must
-// still expose events.HTTPError with StatusCode 401 so credential repair fires.
+// P1 regression: HTTP 401 headers followed by a body that blocks until
+// cancellation must surface events.HTTPError{401} immediately without waiting
+// for the body or the caller deadline, and close the response body; other
+// non-2xx truncated bodies still retain both events.HTTPError and the read error.
 func TestStalled401BodyRetainsHTTPErrorStatus(t *testing.T) {
-	cli := newHTTPStubClient(testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusUnauthorized,
-			Status:     "401 Unauthorized",
-			Header:     http.Header{"Content-Type": []string{"text/plain"}},
-			Body:       &errReader{data: []byte("SESSION"), err: io.ErrUnexpectedEOF},
-			Request:    req,
-		}, nil
-	}))
-	t.Cleanup(cli.Disconnect)
+	t.Run("401_blocking_body_returns_immediately", func(t *testing.T) {
+		var closed atomic.Bool
+		blockBody := &blockingCloseBody{closed: &closed}
+		cli := newHTTPStubClient(testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			blockBody.ctx = req.Context()
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     "401 Unauthorized",
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       blockBody,
+				Request:    req,
+			}, nil
+		}))
+		t.Cleanup(cli.Disconnect)
 
-	_, err := cli.IsBugleDefault(context.Background())
-	if err == nil {
-		t.Fatal("IsBugleDefault unexpectedly succeeded")
-	}
-	var httpErr events.HTTPError
-	if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("err = %v, want events.HTTPError with 401 status retained alongside body read error", err)
-	}
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("err = %v, want underlying io.ErrUnexpectedEOF preserved", err)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := cli.IsBugleDefault(ctx)
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("IsBugleDefault blocked for %v on stalled 401 body", elapsed)
+		}
+		var httpErr events.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("err = %v, want immediate events.HTTPError 401", err)
+		}
+		if !closed.Load() {
+			t.Fatal("401 response body was not closed")
+		}
+	})
+
+	t.Run("non_401_truncated_body_retains_status_and_read_error", func(t *testing.T) {
+		cli := newHTTPStubClient(testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Status:     "403 Forbidden",
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       &errReader{data: []byte("DENIED"), err: io.ErrUnexpectedEOF},
+				Request:    req,
+			}, nil
+		}))
+		t.Cleanup(cli.Disconnect)
+
+		_, err := cli.IsBugleDefault(context.Background())
+		var httpErr events.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("err = %v, want events.HTTPError 403 retained alongside body read error", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("err = %v, want underlying io.ErrUnexpectedEOF preserved", err)
+		}
+	})
+}
+
+type blockingCloseBody struct {
+	ctx    context.Context
+	closed *atomic.Bool
+}
+
+func (b *blockingCloseBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingCloseBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+// P1 regression (round 3): centralize result precedence across all waitForResponse
+// receive paths so (a) a buffered ResponsePayloadError is NEVER discarded when
+// hardTimer and a deadline ctx are simultaneously ready, and (b) explicit
+// context.Canceled wins deterministically even when a grace error is buffered.
+func TestWaitResultPrecedenceOnTimerAndCancelTies(t *testing.T) {
+	t.Run("deadline_plus_hard_timer_preserves_buffered_payload_error", func(t *testing.T) {
+		for i := 0; i < 100; i++ {
+			cli, _ := newTestClient(t)
+			cli.SetResponseHardTimeout(time.Nanosecond)
+			const reqID = "req-tie-deadline"
+			ch := cli.sessionHandler.waitResponse(reqID, gmproto.ActionType_LIST_CONVERSATIONS)
+			cli.HandleRPCMsg(cli.encodeFrame(t, frame{
+				requestID: reqID,
+				action:    gmproto.ActionType_LIST_CONVERSATIONS,
+				account:   testAccount,
+			}))
+			cli.sessionHandler.responseWaitersLock.Lock()
+			w := cli.sessionHandler.responseWaiters[reqID]
+			cli.sessionHandler.responseWaitersLock.Unlock()
+			w.graceTimer.Stop()
+			cli.sessionHandler.expirePayloadWait(reqID, w)
+
+			// Both ch (buffered ResponsePayloadError), hardTimer, and deadline ctx
+			// are ready before waitForResponse enters select.
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			_, err := cli.sessionHandler.waitForResponse(ctx, reqID, ch, false)
+			cancel()
+
+			var payloadErr *ResponsePayloadError
+			if !errors.As(err, &payloadErr) || !payloadErr.AccountSwitch {
+				t.Fatalf("iter %d: err = %v, want *ResponsePayloadError with AccountSwitch=true", i, err)
+			}
+		}
+	})
+
+	t.Run("explicit_cancel_wins_over_buffered_grace_error", func(t *testing.T) {
+		for i := 0; i < 100; i++ {
+			cli, _ := newTestClient(t)
+			cli.SetResponseHardTimeout(time.Nanosecond)
+			const reqID = "req-tie-cancel"
+			ch := cli.sessionHandler.waitResponse(reqID, gmproto.ActionType_LIST_CONVERSATIONS)
+			cli.HandleRPCMsg(cli.encodeFrame(t, frame{
+				requestID: reqID,
+				action:    gmproto.ActionType_LIST_CONVERSATIONS,
+				account:   testAccount,
+			}))
+			cli.sessionHandler.responseWaitersLock.Lock()
+			w := cli.sessionHandler.responseWaiters[reqID]
+			cli.sessionHandler.responseWaitersLock.Unlock()
+			w.graceTimer.Stop()
+			cli.sessionHandler.expirePayloadWait(reqID, w)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := cli.sessionHandler.waitForResponse(ctx, reqID, ch, false)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("iter %d: err = %v, want context.Canceled", i, err)
+			}
+		}
+	})
 }
 
 // P1 regression: WithRelayAcceptedHook fires right after 200 OK relay POST and
