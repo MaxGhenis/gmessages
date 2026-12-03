@@ -191,7 +191,7 @@ func NewAuthData() *AuthData {
 
 func NewClient(authData *AuthData, pk *PushKeys, logger zerolog.Logger, httpSettings exhttp.ClientSettings) *Client {
 	sessionHandler := &SessionHandler{
-		responseWaiters: make(map[string]chan<- *IncomingRPCMessage),
+		responseWaiters: make(map[string]*responseWaiter),
 	}
 	cli := &Client{
 		AuthData:       authData,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,8 +39,9 @@ const maxQueuedAcks = 1024
 type SessionHandler struct {
 	client *Client
 
-	responseWaiters     map[string]chan<- *IncomingRPCMessage
+	responseWaiters     map[string]*responseWaiter
 	responseWaitersLock sync.Mutex
+	payloadGrace        atomic.Int64 // time.Duration; 0 = DefaultResponsePayloadGrace
 
 	ackMapLock sync.Mutex
 	ackMap     []string
@@ -86,7 +88,7 @@ func (s *SessionHandler) sendAsyncMessageWithID(ctx context.Context, params Send
 		return nil, "", err
 	}
 
-	ch := s.waitResponse(requestID)
+	ch := s.waitResponse(requestID, params.Action)
 	url := util.SendMessageURL
 	if s.client.AuthData.HasCookies() {
 		url = util.SendMessageURLGoogle
@@ -110,18 +112,32 @@ func typedResponse[T proto.Message](resp *IncomingRPCMessage, err error) (casted
 		retErr = err
 		return
 	}
+	if resp == nil {
+		retErr = fmt.Errorf("no response received")
+		return
+	}
+	if resp.payloadErr != nil {
+		retErr = resp.payloadErr
+		return
+	}
 	var ok bool
 	casted, ok = resp.DecryptedMessage.(T)
 	if !ok {
-		retErr = fmt.Errorf("unexpected response type %T for %s, expected %T", resp.DecryptedMessage, resp.ResponseID, casted)
+		retErr = fmt.Errorf("unexpected response type %T for %s, expected %T", resp.DecryptedMessage, resp.GetResponseID(), casted)
 	}
 	return
 }
 
-func (s *SessionHandler) waitResponse(requestID string) chan *IncomingRPCMessage {
+func (s *SessionHandler) waitResponse(requestID string, action gmproto.ActionType) chan *IncomingRPCMessage {
 	ch := make(chan *IncomingRPCMessage, 1)
 	s.responseWaitersLock.Lock()
-	s.responseWaiters[requestID] = ch
+	if prev, ok := s.responseWaiters[requestID]; ok {
+		if prev.graceTimer != nil {
+			prev.graceTimer.Stop()
+		}
+		close(prev.ch)
+	}
+	s.responseWaiters[requestID] = &responseWaiter{ch: ch, action: action, sentAt: time.Now()}
 	s.responseWaitersLock.Unlock()
 	return ch
 }
@@ -130,20 +146,48 @@ func (s *SessionHandler) cancelResponse(requestID string, ch chan *IncomingRPCMe
 	s.responseWaitersLock.Lock()
 	defer s.responseWaitersLock.Unlock()
 	// Only close the channel if the response hasn't been claimed yet: receiveResponse
-	// removes the waiter from the map (under the lock) before sending to the channel,
-	// so closing an already-claimed channel here could panic that send.
-	if _, ok := s.responseWaiters[requestID]; ok {
-		delete(s.responseWaiters, requestID)
-		close(ch)
+	// (or expirePayloadWait) removes the waiter from the map (under the lock) before
+	// sending to the channel, so closing an already-claimed channel here could panic
+	// that send.
+	w, ok := s.responseWaiters[requestID]
+	if !ok || w.ch != ch {
+		return
 	}
+	if w.graceTimer != nil {
+		w.graceTimer.Stop()
+	}
+	delete(s.responseWaiters, requestID)
+	close(w.ch)
+}
+
+func (s *SessionHandler) cancelResponseForTimeout(requestID string, ch chan *IncomingRPCMessage) (*ResponsePayloadError, bool) {
+	s.responseWaitersLock.Lock()
+	defer s.responseWaitersLock.Unlock()
+	w, ok := s.responseWaiters[requestID]
+	if !ok || w.ch != ch {
+		return nil, false
+	}
+	if w.graceTimer != nil {
+		w.graceTimer.Stop()
+	}
+	delete(s.responseWaiters, requestID)
+	var payloadErr *ResponsePayloadError
+	if w.skipped > 0 {
+		payloadErr = w.payloadError()
+	}
+	close(w.ch)
+	return payloadErr, true
 }
 
 func (s *SessionHandler) cancelAllResponseWaiters() {
 	s.responseWaitersLock.Lock()
 	defer s.responseWaitersLock.Unlock()
-	for requestID, ch := range s.responseWaiters {
+	for requestID, w := range s.responseWaiters {
+		if w.graceTimer != nil {
+			w.graceTimer.Stop()
+		}
 		delete(s.responseWaiters, requestID)
-		close(ch)
+		close(w.ch)
 	}
 }
 
@@ -151,6 +195,7 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
 	if msg.Message == nil {
 		return false
 	}
+	requestID := msg.Message.SessionID
 	if s.client.AuthData.HasCookies() {
 		switch msg.Message.Action {
 		case gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_INIT, gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_FINISHED:
@@ -158,39 +203,97 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
 			// Very hacky way to ignore weird messages that come before real responses
 			// TODO figure out how to properly handle these
 			if msg.Message.UnencryptedData != nil && msg.Message.EncryptedData == nil {
+				s.responseWaitersLock.Lock()
+				w, pending := s.responseWaiters[requestID]
+				s.responseWaitersLock.Unlock()
+				if pending {
+					s.client.Logger.Debug().
+						Str("request_message_id", requestID).
+						Str("response_message_id", msg.ResponseID).
+						Stringer("request_action", w.action).
+						Dur("elapsed", time.Since(w.sentAt)).
+						Object("frame", msg.Shape).
+						Msg("Ignoring unencrypted intermediate frame for pending request")
+				}
 				return false
 			}
 		}
 	}
-	requestID := msg.Message.SessionID
 	s.responseWaitersLock.Lock()
-	ch, ok := s.responseWaiters[requestID]
+	w, ok := s.responseWaiters[requestID]
 	if !ok {
 		s.responseWaitersLock.Unlock()
+		if msg.Message.Action != gmproto.ActionType_GET_UPDATES {
+			// A response nobody is waiting for: a late answer after its request
+			// already completed (or failed), or a duplicate.
+			s.client.Logger.Info().
+				Str("request_message_id", requestID).
+				Str("response_message_id", msg.ResponseID).
+				Object("frame", msg.Shape).
+				Msg("Received response with no pending request")
+		}
 		return false
 	}
+	if rejectsPayloadless(w.action, msg.Shape) {
+		// The phone answered, but without the encrypted payload that carries
+		// the requested data. Keep waiting for the real response for a bounded
+		// time instead of handing the caller a pre-allocated empty message.
+		w.skipped++
+		w.lastSkipped = msg.Shape
+		w.accountSwitch = w.accountSwitch || msg.Shape.AccountSwitch
+		if w.graceTimer == nil {
+			w.graceTimer = time.AfterFunc(s.responsePayloadGrace(), func() {
+				s.expirePayloadWait(requestID, w)
+			})
+		}
+		skipped := w.skipped
+		action := w.action
+		sentAt := w.sentAt
+		s.responseWaitersLock.Unlock()
+		s.client.Logger.Warn().
+			Str("request_message_id", requestID).
+			Str("response_message_id", msg.ResponseID).
+			Stringer("request_action", action).
+			Int("payloadless_frames", skipped).
+			Dur("elapsed", time.Since(sentAt)).
+			Object("frame", msg.Shape).
+			Msg("Phone answered a pending request without a response payload; waiting for the real response")
+		return true
+	}
 	delete(s.responseWaiters, requestID)
+	if w.graceTimer != nil {
+		w.graceTimer.Stop()
+	}
 	s.responseWaitersLock.Unlock()
 	// Ditto activity is handled by the pinger directly
 	if msg.Message.Action != gmproto.ActionType_NOTIFY_DITTO_ACTIVITY {
 		s.client.onPhoneActivity("request response")
 	}
+	if msg.Shape.HasPayload && msg.Shape.ContentFree() && payloadRequired[w.action] &&
+		msg.DecryptedMessage != nil && msg.DecryptedMessage.ProtoReflect().Descriptor().Fields().Len() > 0 {
+		// Legitimate for an empty folder, but worth seeing when a pull
+		// unexpectedly comes back empty. Shape only: never payload bytes.
+		s.client.Logger.Info().
+			Str("request_message_id", requestID).
+			Stringer("request_action", w.action).
+			Dur("elapsed", time.Since(w.sentAt)).
+			Object("frame", msg.Shape).
+			Msg("Response payload decoded to no known fields")
+	}
 	evt := s.client.Logger.Debug().
 		Str("request_message_id", requestID).
-		Str("response_message_id", msg.ResponseID)
-	if msg.Message != nil {
-		evt.Stringer("message_action", msg.Message.Action)
-	}
+		Str("response_message_id", msg.ResponseID).
+		Stringer("request_action", w.action).
+		Dur("elapsed", time.Since(w.sentAt)).
+		Int("payloadless_frames_before", w.skipped).
+		Object("frame", msg.Shape)
 	if s.client.Logger.GetLevel() == zerolog.TraceLevel {
 		if msg.DecryptedData != nil {
 			evt.Str("data", base64.StdEncoding.EncodeToString(msg.DecryptedData))
 		}
-		if msg.DecryptedMessage != nil {
-			evt.Str("proto_name", string(msg.DecryptedMessage.ProtoReflect().Descriptor().FullName()))
-		}
 	}
 	evt.Msg("Received response")
-	ch <- msg
+	w.ch <- msg
 	return true
 }
 
@@ -199,13 +302,16 @@ func (s *SessionHandler) sendMessageWithParams(ctx context.Context, params SendM
 	if err != nil {
 		return nil, err
 	}
+	return s.waitForResponse(ctx, requestID, ch, params.UserInitiated)
+}
 
+func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, ch chan *IncomingRPCMessage, userInitiated bool) (*IncomingRPCMessage, error) {
 	hardTimer := time.NewTimer(responseHardTimeout)
 	defer hardTimer.Stop()
 
 	// Only short-circuit requests made by the user, no need to timeout faster for background reqs
 	var shortCircuit <-chan time.Time
-	if params.UserInitiated {
+	if userInitiated {
 		shortCircuitTimer := time.NewTimer(pingShortCircuitTimeout)
 		defer shortCircuitTimer.Stop()
 		shortCircuit = shortCircuitTimer.C
@@ -217,20 +323,39 @@ func (s *SessionHandler) sendMessageWithParams(ctx context.Context, params SendM
 			if !ok {
 				return nil, ErrConnectionClosed
 			}
+			if resp != nil && resp.payloadErr != nil {
+				return nil, resp.payloadErr
+			}
 			return resp, nil
 		case <-ctx.Done():
 			s.cancelResponse(requestID, ch)
 			return nil, ctx.Err()
 		case <-shortCircuit:
-			// Notify the pinger in order to trigger an event that the phone isn't responding
-			select {
-			case s.client.pingShortCircuit <- struct{}{}:
-			default:
+			// Notify the pinger in order to trigger an event that the phone isn't responding,
+			// unless the phone already answered this request without a payload.
+			if !s.answeredWithoutPayload(requestID) {
+				select {
+				case s.client.pingShortCircuit <- struct{}{}:
+				default:
+				}
 			}
 			// A nil channel blocks forever, so this only ever fires once per request.
 			shortCircuit = nil
 		case <-hardTimer.C:
-			s.cancelResponse(requestID, ch)
+			payloadErr, claimed := s.cancelResponseForTimeout(requestID, ch)
+			if !claimed {
+				resp, ok := <-ch
+				if !ok {
+					return nil, ErrConnectionClosed
+				}
+				if resp != nil && resp.payloadErr != nil {
+					return nil, resp.payloadErr
+				}
+				return resp, nil
+			}
+			if payloadErr != nil {
+				return nil, payloadErr
+			}
 			return nil, fmt.Errorf("%w in %s", ErrPhoneNotResponding, responseHardTimeout)
 		}
 	}
