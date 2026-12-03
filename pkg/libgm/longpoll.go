@@ -227,7 +227,10 @@ func (dp *dittoPinger) WaitForResponse(ping pendingPing, timeout time.Duration, 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case <-ping.ch:
+	case _, ok := <-ping.ch:
+		if !ok {
+			return
+		}
 		dp.OnRespond(ping.id, time.Since(ping.start), reset)
 		return
 	case <-timer.C:

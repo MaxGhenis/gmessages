@@ -241,6 +241,7 @@ func (s *SessionHandler) expirePayloadWait(requestID string, w *responseWaiter) 
 	}
 	delete(s.responseWaiters, requestID)
 	err := w.payloadError()
+	w.ch <- &IncomingRPCMessage{payloadErr: err}
 	s.responseWaitersLock.Unlock()
 	s.client.Logger.Warn().
 		Str("request_message_id", requestID).
@@ -250,7 +251,6 @@ func (s *SessionHandler) expirePayloadWait(requestID string, w *responseWaiter) 
 		Dur("waited", err.Waited).
 		Object("last_frame", w.lastSkipped).
 		Msg("Phone never sent a response payload; failing the request instead of returning an empty response")
-	w.ch <- &IncomingRPCMessage{payloadErr: err}
 }
 
 // payloadError describes a request answered only by payload-less frames. The

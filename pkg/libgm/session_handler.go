@@ -25,6 +25,43 @@ var ErrPhoneNotResponding = errors.New("phone did not respond to request")
 // ErrConnectionClosed is returned for requests that were still waiting for a response when the client was disconnected.
 var ErrConnectionClosed = errors.New("client disconnected before response was received")
 
+// PhoneWaitCanceledError indicates that a request's context expired or was
+// canceled while waiting for the phone to answer AFTER Google's relay accepted
+// the HTTP POST (200 OK). Callers can inspect errors.As(err, new(*PhoneWaitCanceledError))
+// to distinguish post-relay phone waits from HTTP relay errors while preserving
+// errors.Is checks against context.DeadlineExceeded / context.Canceled.
+type PhoneWaitCanceledError struct {
+	Err error
+}
+
+func (e *PhoneWaitCanceledError) Error() string {
+	return fmt.Sprintf("phone response wait ended: %v", e.Err)
+}
+
+func (e *PhoneWaitCanceledError) Unwrap() error {
+	return e.Err
+}
+
+type relayAcceptedHookKey struct{}
+
+// WithRelayAcceptedHook attaches a callback to ctx that is invoked once
+// Google's relay HTTP POST returns 200 OK, right before waitForResponse starts.
+func WithRelayAcceptedHook(ctx context.Context, fn func()) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, relayAcceptedHookKey{}, fn)
+}
+
+func notifyRelayAccepted(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(relayAcceptedHookKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
 // pingShortCircuitTimeout is how long to wait for a response before poking the ditto pinger
 // (which will send a PhoneNotResponding event if its ping doesn't get a response quickly either).
 const pingShortCircuitTimeout = 5 * time.Second
@@ -235,10 +272,12 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
 		}
 		return false
 	}
-	if rejectsPayloadless(w.action, msg.Shape) {
+	if rejectsPayloadless(w.action, msg.Shape) || (w.skipped > 0 && !msg.Shape.HasPayload) {
 		// The phone answered, but without the encrypted payload that carries
-		// the requested data. Keep waiting for the real response for a bounded
-		// time instead of handing the caller a pre-allocated empty message.
+		// the requested data. Once a payload-less frame (such as a field-11
+		// account container) has been rejected for this request, require an
+		// encrypted payload (field 8) so a follow-up bare header cannot claim
+		// the waiter as an empty success before the real page arrives.
 		w.skipped++
 		w.lastSkipped = msg.Shape
 		w.accountSwitch = w.accountSwitch || msg.Shape.AccountSwitch
@@ -265,28 +304,34 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
 	if w.graceTimer != nil {
 		w.graceTimer.Stop()
 	}
+	// Deliver to the 1-buffered waiter channel before unlocking or invoking
+	// callbacks so a slow callback cannot block timeout/disconnect cleanup.
+	w.ch <- msg
+	action := w.action
+	sentAt := w.sentAt
+	skipped := w.skipped
 	s.responseWaitersLock.Unlock()
 	// Ditto activity is handled by the pinger directly
 	if msg.Message.Action != gmproto.ActionType_NOTIFY_DITTO_ACTIVITY {
 		s.client.onPhoneActivity("request response")
 	}
-	if msg.Shape.HasPayload && msg.Shape.ContentFree() && payloadRequired[w.action] &&
+	if msg.Shape.HasPayload && msg.Shape.ContentFree() && payloadRequired[action] &&
 		msg.DecryptedMessage != nil && msg.DecryptedMessage.ProtoReflect().Descriptor().Fields().Len() > 0 {
 		// Legitimate for an empty folder, but worth seeing when a pull
 		// unexpectedly comes back empty. Shape only: never payload bytes.
 		s.client.Logger.Info().
 			Str("request_message_id", requestID).
-			Stringer("request_action", w.action).
-			Dur("elapsed", time.Since(w.sentAt)).
+			Stringer("request_action", action).
+			Dur("elapsed", time.Since(sentAt)).
 			Object("frame", msg.Shape).
 			Msg("Response payload decoded to no known fields")
 	}
 	evt := s.client.Logger.Debug().
 		Str("request_message_id", requestID).
 		Str("response_message_id", msg.ResponseID).
-		Stringer("request_action", w.action).
-		Dur("elapsed", time.Since(w.sentAt)).
-		Int("payloadless_frames_before", w.skipped).
+		Stringer("request_action", action).
+		Dur("elapsed", time.Since(sentAt)).
+		Int("payloadless_frames_before", skipped).
 		Object("frame", msg.Shape)
 	if s.client.Logger.GetLevel() == zerolog.TraceLevel {
 		if msg.DecryptedData != nil {
@@ -294,7 +339,6 @@ func (s *SessionHandler) receiveResponse(msg *IncomingRPCMessage) bool {
 		}
 	}
 	evt.Msg("Received response")
-	w.ch <- msg
 	return true
 }
 
@@ -303,6 +347,7 @@ func (s *SessionHandler) sendMessageWithParams(ctx context.Context, params SendM
 	if err != nil {
 		return nil, err
 	}
+	notifyRelayAccepted(ctx)
 	return s.waitForResponse(ctx, requestID, ch, params.UserInitiated)
 }
 
@@ -339,8 +384,32 @@ func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, 
 			}
 			return resp, nil
 		case <-ctx.Done():
-			s.cancelResponse(requestID, ch)
-			return nil, ctx.Err()
+			payloadErr, claimed := s.cancelResponseForTimeout(requestID, ch)
+			if !claimed {
+				select {
+				case resp, ok := <-ch:
+					if !ok {
+						if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+							return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
+						}
+						return nil, ErrConnectionClosed
+					}
+					if resp != nil && resp.payloadErr != nil {
+						if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+							return nil, resp.payloadErr
+						}
+						return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
+					}
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return resp, nil
+					}
+				default:
+				}
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && payloadErr != nil {
+				return nil, payloadErr
+			}
+			return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
 		case <-shortCircuit:
 			// Notify the pinger in order to trigger an event that the phone isn't responding,
 			// unless the phone already answered this request without a payload.
@@ -355,14 +424,18 @@ func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, 
 		case <-hardTimer.C:
 			payloadErr, claimed := s.cancelResponseForTimeout(requestID, ch)
 			if !claimed {
-				resp, ok := <-ch
-				if !ok {
-					return nil, ErrConnectionClosed
+				select {
+				case resp, ok := <-ch:
+					if !ok {
+						return nil, ErrConnectionClosed
+					}
+					if resp != nil && resp.payloadErr != nil {
+						return nil, resp.payloadErr
+					}
+					return resp, nil
+				case <-ctx.Done():
+					return nil, &PhoneWaitCanceledError{Err: ctx.Err()}
 				}
-				if resp != nil && resp.payloadErr != nil {
-					return nil, resp.payloadErr
-				}
-				return resp, nil
 			}
 			if payloadErr != nil {
 				return nil, payloadErr

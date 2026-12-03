@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	neturl "net/url"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -78,7 +79,11 @@ func (c *Client) makeProtobufHTTPRequestContext(ctx context.Context, url string,
 		select {
 		case <-time.After(retryIn):
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, &neturl.Error{
+				Op:  http.MethodPost,
+				URL: url,
+				Err: fmt.Errorf("retry after %w: %w", events.HTTPError{Resp: res}, ctx.Err()),
+			}
 		}
 	}
 }
@@ -112,6 +117,10 @@ func typedHTTPResponse[T proto.Message](resp *http.Response, err error) (parsed 
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			retErr = fmt.Errorf("failed to read response body (%w): %w", events.HTTPError{Resp: resp, Body: body}, err)
+			return
+		}
 		retErr = fmt.Errorf("failed to read response body: %w", err)
 		return
 	}
