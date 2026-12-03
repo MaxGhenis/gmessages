@@ -42,6 +42,7 @@ type SessionHandler struct {
 	responseWaiters     map[string]*responseWaiter
 	responseWaitersLock sync.Mutex
 	payloadGrace        atomic.Int64 // time.Duration; 0 = DefaultResponsePayloadGrace
+	hardTimeout         atomic.Int64 // time.Duration; 0 = responseHardTimeout
 
 	ackMapLock sync.Mutex
 	ackMap     []string
@@ -305,8 +306,18 @@ func (s *SessionHandler) sendMessageWithParams(ctx context.Context, params SendM
 	return s.waitForResponse(ctx, requestID, ch, params.UserInitiated)
 }
 
+func (s *SessionHandler) effectiveHardTimeout() time.Duration {
+	if s != nil {
+		if d := time.Duration(s.hardTimeout.Load()); d > 0 {
+			return d
+		}
+	}
+	return responseHardTimeout
+}
+
 func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, ch chan *IncomingRPCMessage, userInitiated bool) (*IncomingRPCMessage, error) {
-	hardTimer := time.NewTimer(responseHardTimeout)
+	timeout := s.effectiveHardTimeout()
+	hardTimer := time.NewTimer(timeout)
 	defer hardTimer.Stop()
 
 	// Only short-circuit requests made by the user, no need to timeout faster for background reqs
@@ -356,7 +367,7 @@ func (s *SessionHandler) waitForResponse(ctx context.Context, requestID string, 
 			if payloadErr != nil {
 				return nil, payloadErr
 			}
-			return nil, fmt.Errorf("%w in %s", ErrPhoneNotResponding, responseHardTimeout)
+			return nil, fmt.Errorf("%w in %s", ErrPhoneNotResponding, timeout)
 		}
 	}
 }

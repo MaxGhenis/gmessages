@@ -256,6 +256,27 @@ func (c *Client) SetDataReceiveCheckInterval(interval time.Duration) {
 	}
 }
 
+// SetResponseHardTimeout overrides how long waitForResponse waits for the phone
+// to answer after Google's relay accepts a request. Non-positive durations reset
+// to the default (60s).
+func (c *Client) SetResponseHardTimeout(timeout time.Duration) {
+	if c == nil || c.sessionHandler == nil {
+		return
+	}
+	if timeout < 0 {
+		timeout = 0
+	}
+	c.sessionHandler.hardTimeout.Store(int64(timeout))
+}
+
+// ResponseHardTimeout returns the effective per-request phone wait timeout.
+func (c *Client) ResponseHardTimeout() time.Duration {
+	if c == nil || c.sessionHandler == nil {
+		return responseHardTimeout
+	}
+	return c.sessionHandler.effectiveHardTimeout()
+}
+
 func (c *Client) checkLoggedIn() error {
 	if c == nil {
 		return ErrClientIsNil
