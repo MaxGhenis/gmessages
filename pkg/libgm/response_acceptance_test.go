@@ -410,7 +410,7 @@ func TestAcceptanceInvariantOverRandomFrameSequences(t *testing.T) {
 			switch {
 			case kind == "payload" || kind == "empty-payload":
 				want = kind
-			case kind == "header" && !objectRequired[action]:
+			case kind == "header" && !objectRequired[action] && !rejected:
 				want = kind
 			case kind == "account" || kind == "header":
 				rejected = true
