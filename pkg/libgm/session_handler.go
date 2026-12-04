@@ -109,7 +109,7 @@ func (s *SessionHandler) sendMessageNoResponse(ctx context.Context, params SendM
 		Stringer("message_action", params.Action).
 		Str("message_id", requestID).
 		Msg("Sending request to phone (not expecting response)")
-	_, err = typedHTTPResponse[*gmproto.OutgoingRPCResponse](
+	_, err = typedRelayHTTPResponse[*gmproto.OutgoingRPCResponse](
 		s.client.makeProtobufHTTPRequestContext(ctx, url, payload, ContentTypePBLite, false),
 	)
 	return err
@@ -135,7 +135,7 @@ func (s *SessionHandler) sendAsyncMessageWithID(ctx context.Context, params Send
 		Stringer("message_action", params.Action).
 		Str("message_id", requestID).
 		Msg("Sending request to phone")
-	_, err = typedHTTPResponse[*gmproto.OutgoingRPCResponse](
+	_, err = typedRelayHTTPResponse[*gmproto.OutgoingRPCResponse](
 		s.client.makeProtobufHTTPRequestContext(ctx, url, payload, ContentTypePBLite, false),
 	)
 	if err != nil {
@@ -624,7 +624,7 @@ func (s *SessionHandler) sendAckRequest() {
 	if s.client.AuthData.HasCookies() {
 		url = util.AckMessagesURLGoogle
 	}
-	_, err := typedHTTPResponse[*gmproto.OutgoingRPCResponse](
+	_, err := typedRelayHTTPResponse[*gmproto.OutgoingRPCResponse](
 		s.client.makeProtobufHTTPRequest(url, payload, ContentTypePBLite),
 	)
 	if err != nil {

@@ -110,16 +110,25 @@ func decodeProtoResp(body []byte, contentType string, into proto.Message) error 
 }
 
 func typedHTTPResponse[T proto.Message](resp *http.Response, err error) (parsed T, retErr error) {
+	return decodeTypedHTTPResponse[T](resp, err, false)
+}
+
+func typedRelayHTTPResponse[T proto.Message](resp *http.Response, err error) (parsed T, retErr error) {
+	return decodeTypedHTTPResponse[T](resp, err, true)
+}
+
+func decodeTypedHTTPResponse[T proto.Message](resp *http.Response, err error, fastFailUnauthorized bool) (parsed T, retErr error) {
 	if err != nil {
 		retErr = err
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		// Surface HTTP 401 immediately without blocking on an optional error
-		// body: if the relay sends 401 headers and stalls the body, waiting on
-		// io.ReadAll can outlive a probe/request deadline and mask credential
-		// expiry as a timeout.
+	if fastFailUnauthorized && resp.StatusCode == http.StatusUnauthorized {
+		// Relay RPCs (SendMessage/Ack) only need the 401 status to trigger
+		// credential expiry handling; surfacing HTTP 401 immediately avoids
+		// blocking on a stalled error body that could outlive probe/request
+		// deadlines. Non-relay callers like RefreshAuthToken keep full error
+		// body decoding so events.ErrInvalidCredentials stays intact.
 		retErr = events.HTTPError{Resp: resp}
 		return
 	}

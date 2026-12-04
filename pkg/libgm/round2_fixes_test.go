@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exhttp"
+	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -247,6 +248,32 @@ func TestStalled401BodyRetainsHTTPErrorStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("non_relay_401_preserves_decoded_invalid_credentials", func(t *testing.T) {
+		rawErrBody, err := proto.Marshal(events.ErrInvalidCredentials.Data)
+		if err != nil {
+			t.Fatalf("marshal error response: %v", err)
+		}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.invalid/refresh", nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Status:     "401 Unauthorized",
+			Header:     http.Header{"Content-Type": []string{ContentTypeProtobuf}},
+			Body:       io.NopCloser(bytes.NewReader(rawErrBody)),
+			Request:    req,
+		}
+		_, err = typedHTTPResponse[*gmproto.RegisterRefreshResponse](resp, nil)
+		if !errors.Is(err, events.ErrInvalidCredentials) {
+			t.Fatalf("typedHTTPResponse(401) err = %v, want events.ErrInvalidCredentials", err)
+		}
+		var httpErr events.HTTPError
+		if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("typedHTTPResponse(401) missing unwrapped HTTPError 401: %v", err)
+		}
+	})
+
 	t.Run("non_401_truncated_body_retains_status_and_read_error", func(t *testing.T) {
 		cli := newHTTPStubClient(testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -304,8 +331,12 @@ func TestWaitResultPrecedenceOnTimerAndCancelTies(t *testing.T) {
 			cli.sessionHandler.responseWaitersLock.Lock()
 			w := cli.sessionHandler.responseWaiters[reqID]
 			cli.sessionHandler.responseWaitersLock.Unlock()
-			w.graceTimer.Stop()
-			cli.sessionHandler.expirePayloadWait(reqID, w)
+			if w != nil {
+				if w.graceTimer != nil {
+					w.graceTimer.Stop()
+				}
+				cli.sessionHandler.expirePayloadWait(reqID, w)
+			}
 
 			// Both ch (buffered ResponsePayloadError), hardTimer, and deadline ctx
 			// are ready before waitForResponse enters select.
@@ -334,8 +365,12 @@ func TestWaitResultPrecedenceOnTimerAndCancelTies(t *testing.T) {
 			cli.sessionHandler.responseWaitersLock.Lock()
 			w := cli.sessionHandler.responseWaiters[reqID]
 			cli.sessionHandler.responseWaitersLock.Unlock()
-			w.graceTimer.Stop()
-			cli.sessionHandler.expirePayloadWait(reqID, w)
+			if w != nil {
+				if w.graceTimer != nil {
+					w.graceTimer.Stop()
+				}
+				cli.sessionHandler.expirePayloadWait(reqID, w)
+			}
 
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
