@@ -256,8 +256,16 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 		return
 	}
 
+	isLogout := msg.isGaiaLogout()
+	if isLogout {
+		c.phone.clearPingFailures()
+		// Even the periodic sender can get a 401 as soon as we queue this ack.
+		c.triggerEvent(&events.GaiaLoggedOut{})
+	}
 	c.sessionHandler.queueMessageAck(msg.ResponseID)
-	if c.sessionHandler.receiveResponse(msg) {
+	// receiveResponse counts a matched reply as phone activity, so a logout
+	// frame never goes to the waiters.
+	if !isLogout && c.sessionHandler.receiveResponse(msg) {
 		return
 	}
 	logEvt := c.Logger.Debug().
@@ -277,7 +285,7 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 			c.skipCount--
 			msg.IsOld = true
 		}
-		if !msg.IsOld {
+		if !msg.IsOld && !isLogout {
 			c.onPhoneActivity("data event")
 		}
 		c.handleUpdatesEvent(msg)
@@ -292,12 +300,17 @@ type WrappedMessage struct {
 
 var hackyLoggedOutBytes = []byte{0x72, 0x00}
 
+func (msg *IncomingRPCMessage) isGaiaLogout() bool {
+	return msg.BugleRoute == gmproto.BugleRoute_DataEvent &&
+		msg.Message.GetAction() == gmproto.ActionType_GET_UPDATES &&
+		msg.DecryptedData == nil && bytes.Equal(msg.Message.UnencryptedData, hackyLoggedOutBytes)
+}
+
 func (c *Client) handleUpdatesEvent(msg *IncomingRPCMessage) {
 	switch msg.Message.Action {
 	case gmproto.ActionType_GET_UPDATES:
-		if msg.DecryptedData == nil && bytes.Equal(msg.Message.UnencryptedData, hackyLoggedOutBytes) {
+		if msg.isGaiaLogout() {
 			c.sessionHandler.sendAckRequest()
-			c.triggerEvent(&events.GaiaLoggedOut{})
 			return
 		}
 		if !msg.IsOld {

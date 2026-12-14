@@ -115,11 +115,6 @@ func (s *SessionHandler) sendMessageNoResponse(ctx context.Context, params SendM
 	return err
 }
 
-func (s *SessionHandler) sendAsyncMessage(ctx context.Context, params SendMessageParams) (<-chan *IncomingRPCMessage, error) {
-	ch, _, err := s.sendAsyncMessageWithID(ctx, params)
-	return ch, err
-}
-
 func (s *SessionHandler) sendAsyncMessageWithID(ctx context.Context, params SendMessageParams) (chan *IncomingRPCMessage, string, error) {
 	requestID, payload, err := s.buildMessage(params)
 	if err != nil {
