@@ -21,7 +21,7 @@ func (c *Client) StartLogin(ctx context.Context) (string, error) {
 		return "", err
 	}
 	c.updateTachyonAuthToken(registered.GetAuthKeyData())
-	go c.doLongPoll(ctx, false, false, nil, c.registerLongPoll())
+	go c.doLongPoll(ctx, false, false, nil)
 	qr, err := c.GenerateQRCodeData(registered.GetPairingKey())
 	if err != nil {
 		return "", fmt.Errorf("failed to generate QR code: %w", err)

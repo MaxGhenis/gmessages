@@ -462,8 +462,7 @@ func tryReadBody(resp io.ReadCloser) []byte {
 	return data
 }
 
-func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFirstConnect, finish func()) bool {
-	defer finish()
+func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFirstConnect func()) bool {
 	c.listenID++
 	listenID := c.listenID
 	listenReqID := uuid.NewString()
