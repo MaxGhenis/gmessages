@@ -256,12 +256,15 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 		return
 	}
 
-	if msg.isGaiaLogout() {
+	isLogout := msg.isGaiaLogout()
+	if isLogout {
 		// Even the periodic sender can get a 401 as soon as we queue this ack.
 		c.triggerEvent(&events.GaiaLoggedOut{})
 	}
 	c.sessionHandler.queueMessageAck(msg.ResponseID)
-	if c.sessionHandler.receiveResponse(msg) {
+	// receiveResponse counts a matched reply as phone activity, so a logout
+	// frame never goes to the waiters.
+	if !isLogout && c.sessionHandler.receiveResponse(msg) {
 		return
 	}
 	logEvt := c.Logger.Debug().
@@ -281,7 +284,7 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 			c.skipCount--
 			msg.IsOld = true
 		}
-		if !msg.IsOld {
+		if !msg.IsOld && !isLogout {
 			c.onPhoneActivity("data event")
 		}
 		c.handleUpdatesEvent(msg)

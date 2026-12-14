@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
@@ -58,6 +60,42 @@ func TestGaiaLoggedOutBeforeAck(t *testing.T) {
 	}
 }
 
+func TestGaiaLogoutDoesNotSignalPhoneRecovery(t *testing.T) {
+	var order []string
+	cli := newAckOrderClient(t, &order, http.StatusOK)
+	cli.AuthData.DestRegID = uuid.New()
+	cli.phone.notRespondingSent = true
+	logout := cli.encodeFrame(t, frame{
+		requestID: "logout", action: gmproto.ActionType_GET_UPDATES, unencrypted: hackyLoggedOutBytes,
+	})
+	cli.SetEventHandler(func(evt any) {
+		switch evt.(type) {
+		case *events.GaiaLoggedOut:
+			order = append(order, "logout")
+		case *events.PhoneRespondingAgain:
+			t.Fatal("logout signaled phone recovery")
+		default:
+			t.Fatalf("unexpected event %T", evt)
+		}
+	})
+
+	cli.HandleRPCMsg(logout)
+	// Without cookies, a matching waiter could otherwise claim a replayed marker.
+	cli.skipCount = 1
+	cli.sessionHandler.waitResponse("logout", gmproto.ActionType_GET_UPDATES)
+	cli.HandleRPCMsg(logout)
+	if cli.skipCount != 0 {
+		t.Errorf("skipCount = %d after replay, want 0", cli.skipCount)
+	}
+	if !cli.phone.notRespondingSent {
+		t.Error("logout cleared the phone's unresponsive state")
+	}
+	ack := "ack " + logout.ResponseID
+	if want := []string{"logout", ack, "logout", ack}; !slices.Equal(order, want) {
+		t.Fatalf("order = %q, want %q", order, want)
+	}
+}
+
 func TestNormalDataAckQueuedBeforeRouting(t *testing.T) {
 	var order []string
 	cli := newAckOrderClient(t, &order, http.StatusOK)
@@ -67,6 +105,9 @@ func TestNormalDataAckQueuedBeforeRouting(t *testing.T) {
 		payload: &gmproto.UpdateEvents{
 			Event: &gmproto.UpdateEvents_SettingsEvent{SettingsEvent: &gmproto.Settings{}},
 		},
+	})
+	reply := cli.encodeFrame(t, frame{
+		requestID: "list", action: gmproto.ActionType_LIST_CONVERSATIONS, payload: populatedList(),
 	})
 	logout := cli.encodeFrame(t, frame{
 		requestID: "logout", action: gmproto.ActionType_GET_UPDATES, unencrypted: hackyLoggedOutBytes,
@@ -79,7 +120,7 @@ func TestNormalDataAckQueuedBeforeRouting(t *testing.T) {
 			}
 			order = append(order, "settings")
 		case *events.GaiaLoggedOut:
-			// Simulate a periodic tick during logout. Only the earlier update is eligible.
+			// The periodic tick should send both earlier acks during logout.
 			order = append(order, "logout start")
 			cli.sessionHandler.sendAckRequest()
 			order = append(order, "logout end")
@@ -89,8 +130,22 @@ func TestNormalDataAckQueuedBeforeRouting(t *testing.T) {
 	})
 
 	cli.HandleRPCMsg(update)
+	waiter := cli.sessionHandler.waitResponse("list", gmproto.ActionType_LIST_CONVERSATIONS)
+	cli.HandleRPCMsg(reply)
+	select {
+	case got := <-waiter:
+		if got == nil || got.ResponseID != reply.ResponseID {
+			t.Fatalf("waiter received %v, want reply %s", got, reply.ResponseID)
+		}
+	default:
+		t.Fatal("reply did not reach the pending waiter")
+	}
 	cli.HandleRPCMsg(logout)
-	want := []string{"settings", "logout start", "ack " + update.ResponseID, "logout end", "ack " + logout.ResponseID}
+	want := []string{
+		"settings", "logout start",
+		"ack " + update.ResponseID, "ack " + reply.ResponseID,
+		"logout end", "ack " + logout.ResponseID,
+	}
 	if !slices.Equal(order, want) {
 		t.Fatalf("order = %q, want %q", order, want)
 	}
