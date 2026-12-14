@@ -258,6 +258,7 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 
 	isLogout := msg.isGaiaLogout()
 	if isLogout {
+		c.phone.clearPingFailures()
 		// Even the periodic sender can get a 401 as soon as we queue this ack.
 		c.triggerEvent(&events.GaiaLoggedOut{})
 	}

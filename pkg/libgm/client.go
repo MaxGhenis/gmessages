@@ -151,6 +151,8 @@ type Client struct {
 	sessionHandler *SessionHandler
 
 	longPollingConn atomic.Pointer[io.ReadCloser]
+	longPollsLock   sync.Mutex
+	longPolls       map[chan struct{}]struct{}
 	listenID        int
 	skipCount       int
 	disconnecting   bool
@@ -198,6 +200,7 @@ func NewClient(authData *AuthData, pk *PushKeys, logger zerolog.Logger, httpSett
 		PushKeys:       pk,
 		Logger:         logger,
 		sessionHandler: sessionHandler,
+		longPolls:      make(map[chan struct{}]struct{}),
 
 		http:   httpSettings.Compile(),
 		lphttp: httpSettings.WithGlobalTimeout(30 * time.Minute).Compile(),
@@ -288,6 +291,19 @@ func (c *Client) checkLoggedIn() error {
 	return nil
 }
 
+func (c *Client) registerLongPoll() func() {
+	done := make(chan struct{})
+	c.longPollsLock.Lock()
+	c.longPolls[done] = struct{}{}
+	c.longPollsLock.Unlock()
+	return func() {
+		c.longPollsLock.Lock()
+		delete(c.longPolls, done)
+		close(done)
+		c.longPollsLock.Unlock()
+	}
+}
+
 func (c *Client) startLongPolling(ctx context.Context) {
 	c.bumpNextDataReceiveCheck(10 * time.Minute)
 
@@ -296,7 +312,7 @@ func (c *Client) startLongPolling(ctx context.Context) {
 	//	return fmt.Errorf("failed to get web encryption key: %w", err)
 	//}
 	//c.updateWebEncryptionKey(webEncryptionKeyResponse.GetKey())
-	go c.doLongPoll(ctx, true, false, c.postConnect)
+	go c.doLongPoll(ctx, true, false, c.postConnect, c.registerLongPoll())
 	c.sessionHandler.startAckInterval()
 }
 
@@ -323,7 +339,7 @@ func (c *Client) ConnectBackground(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
-	cleanExit := c.doLongPoll(ctx, true, true, nil)
+	cleanExit := c.doLongPoll(ctx, true, true, nil, c.registerLongPoll())
 	c.sessionHandler.sendAckRequest()
 	if !cleanExit {
 		return fmt.Errorf("polling exited uncleanly")
@@ -404,6 +420,21 @@ func (c *Client) Disconnect() {
 	// never arrive after it has been torn down.
 	c.sessionHandler.cancelAllResponseWaiters()
 	c.http.CloseIdleConnections()
+}
+
+// WaitLongPollStopped waits for current readers. Call it after Disconnect outside the event handler.
+func (c *Client) WaitLongPollStopped(ctx context.Context) error {
+	c.longPollsLock.Lock()
+	polls := maps.Clone(c.longPolls)
+	c.longPollsLock.Unlock()
+	for done := range polls {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (c *Client) IsConnected() bool {

@@ -69,6 +69,12 @@ func (pl *phoneLiveness) onLiveness() (notRespondingSent, wasFailing, needsCatch
 	return
 }
 
+func (pl *phoneLiveness) clearPingFailures() {
+	pl.lock.Lock()
+	pl.timeouts, pl.sendFails = 0, 0
+	pl.lock.Unlock()
+}
+
 func (pl *phoneLiveness) onTimeout(alertTimeoutCount int) (timeouts int, sendNotResponding bool) {
 	pl.lock.Lock()
 	defer pl.lock.Unlock()
@@ -456,7 +462,8 @@ func tryReadBody(resp io.ReadCloser) []byte {
 	return data
 }
 
-func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFirstConnect func()) bool {
+func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFirstConnect, finish func()) bool {
+	defer finish()
 	c.listenID++
 	listenID := c.listenID
 	listenReqID := uuid.NewString()

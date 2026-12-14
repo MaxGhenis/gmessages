@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -162,6 +163,9 @@ func TestClaimedResponseDeliversBeforeCallback(t *testing.T) {
 
 	go cli.HandleRPCMsg(msg)
 	<-callbackEntered
+	if !slices.Contains(cli.sessionHandler.ackMap, msg.ResponseID) {
+		t.Errorf("ack for %s missing while the liveness callback is blocked", msg.ResponseID)
+	}
 
 	// Even while evHandler is still blocked, the response is already in ch!
 	cli.SetResponseHardTimeout(25 * time.Millisecond)

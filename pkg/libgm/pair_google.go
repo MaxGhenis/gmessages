@@ -419,7 +419,7 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 	c.AuthData.DestRegID = destRegUUID
 	var longPollConnectWait sync.WaitGroup
 	longPollConnectWait.Add(1)
-	go c.doLongPoll(bgCtx, false, false, longPollConnectWait.Done)
+	go c.doLongPoll(bgCtx, false, false, longPollConnectWait.Done, c.registerLongPoll())
 	longPollConnectWait.Wait()
 	ps := NewPairingSession(*destRegDev)
 	clientInit, _, err := ps.PreparePayloads()

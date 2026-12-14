@@ -64,13 +64,19 @@ func TestGaiaLogoutDoesNotSignalPhoneRecovery(t *testing.T) {
 	var order []string
 	cli := newAckOrderClient(t, &order, http.StatusOK)
 	cli.AuthData.DestRegID = uuid.New()
+	cli.phone.timeouts = 3
+	cli.phone.sendFails = 1
 	cli.phone.notRespondingSent = true
+	cli.phone.recoveryInterval = initialRecoveryInterval
 	logout := cli.encodeFrame(t, frame{
 		requestID: "logout", action: gmproto.ActionType_GET_UPDATES, unencrypted: hackyLoggedOutBytes,
 	})
 	cli.SetEventHandler(func(evt any) {
 		switch evt.(type) {
 		case *events.GaiaLoggedOut:
+			if got := cli.phone.timeoutCount(); got != 0 || cli.phone.sendFails != 0 {
+				t.Errorf("ping failures at logout = %d timeouts, %d send failures, want zero", got, cli.phone.sendFails)
+			}
 			order = append(order, "logout")
 		case *events.PhoneRespondingAgain:
 			t.Fatal("logout signaled phone recovery")
@@ -80,6 +86,9 @@ func TestGaiaLogoutDoesNotSignalPhoneRecovery(t *testing.T) {
 	})
 
 	cli.HandleRPCMsg(logout)
+	if cli.phone.firstPingDone || cli.phone.recoveryInterval != initialRecoveryInterval {
+		t.Error("logout changed the first ping state or recovery interval")
+	}
 	// Without cookies, a matching waiter could otherwise claim a replayed marker.
 	cli.skipCount = 1
 	cli.sessionHandler.waitResponse("logout", gmproto.ActionType_GET_UPDATES)
