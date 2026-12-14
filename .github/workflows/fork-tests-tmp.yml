@@ -1,0 +1,31 @@
+name: Fork tests (temporary)
+on: push
+env:
+  GOTOOLCHAIN: local
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: Install libolm
+        run: sudo apt-get install -y libolm-dev libolm3
+      - name: Build and vet
+        run: go build ./... && go vet ./pkg/libgm/...
+      - name: Tests
+        run: go test -count=1 ./pkg/libgm/...
+      - name: Race tests
+        run: go test -race -count=1 ./pkg/libgm/...
+      - name: New tests three more times
+        run: go test -race -count=3 -run 'TestGaiaLogoutDoesNotSignalPhoneRecovery|TestClaimedResponseDeliversBeforeCallback' ./pkg/libgm/
+      - name: The logout test on the previous round (expected to fail)
+        run: |
+          rm -rf pkg/libgm
+          git checkout -q 459198aeb56640bc257d34a6db83131db08718a6 -- pkg/libgm
+          git checkout -q HEAD~1 -- pkg/libgm/event_handler_test.go
+          go test -count=1 -run 'TestGaiaLogoutDoesNotSignalPhoneRecovery' ./pkg/libgm/ || echo "PROBE: failed at 459198a as expected"
