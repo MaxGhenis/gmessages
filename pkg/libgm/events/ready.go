@@ -109,4 +109,12 @@ type PingFailed struct {
 	ErrorCount int
 }
 
+// AuthExpired reports that the server keeps answering background acks with
+// HTTP 401, so the session's cookies have most likely expired. It is sent only
+// after acks have failed this way for a few seconds, so that a GaiaLoggedOut
+// which is already on its way can arrive first. It repeats while acks keep failing.
+type AuthExpired struct {
+	Error error
+}
+
 type HackySetActiveMayFail struct{}

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/exp/slices"
 	"google.golang.org/protobuf/proto"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
@@ -73,6 +75,11 @@ const responseHardTimeout = 60 * time.Second
 // so the queue can't grow unboundedly if the server is unreachable for a long time.
 const maxQueuedAcks = 1024
 
+// ackUnauthorizedGrace is how long acks must keep failing with HTTP 401 before
+// AuthExpired is sent. Failed acks are retried every 5 seconds, so the second
+// periodic attempt is normally the first one past it.
+const ackUnauthorizedGrace = 4 * time.Second
+
 type SessionHandler struct {
 	client *Client
 
@@ -85,6 +92,9 @@ type SessionHandler struct {
 	ackMap     []string
 	ackTicker  *time.Ticker
 	ackStop    chan struct{}
+	// ackUnauthorizedSince is when the current run of ack 401s started, or zero.
+	// Guarded by ackMapLock.
+	ackUnauthorizedSince time.Time
 
 	sessionID string
 }
@@ -563,6 +573,8 @@ func (s *SessionHandler) startAckInterval() {
 	stop := make(chan struct{})
 	s.ackTicker = ticker
 	s.ackStop = stop
+	// A 401 from before a disconnect says nothing about the cookies in use now.
+	s.ackUnauthorizedSince = time.Time{}
 	go func() {
 		for {
 			select {
@@ -634,5 +646,28 @@ func (s *SessionHandler) sendAckRequest() {
 		s.ackMapLock.Unlock()
 	} else {
 		s.client.Logger.Trace().Strs("message_ids", dataToAck).Msg("Sent acks")
+	}
+	s.noteAckResult(err)
+}
+
+// noteAckResult sends AuthExpired once acks have failed with HTTP 401 for
+// ackUnauthorizedGrace. Acks are also sent outside the periodic loop, so this
+// goes by time rather than by the number of failures. Any other result starts
+// over.
+func (s *SessionHandler) noteAckResult(err error) {
+	var httpErr events.HTTPError
+	unauthorized := errors.As(err, &httpErr) && httpErr.Resp != nil && httpErr.Resp.StatusCode == http.StatusUnauthorized
+	s.ackMapLock.Lock()
+	expired := false
+	if !unauthorized {
+		s.ackUnauthorizedSince = time.Time{}
+	} else if s.ackUnauthorizedSince.IsZero() {
+		s.ackUnauthorizedSince = time.Now()
+	} else {
+		expired = time.Since(s.ackUnauthorizedSince) >= ackUnauthorizedGrace
+	}
+	s.ackMapLock.Unlock()
+	if expired {
+		s.client.triggerEvent(&events.AuthExpired{Error: err})
 	}
 }

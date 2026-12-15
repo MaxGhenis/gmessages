@@ -147,7 +147,7 @@ const minBugleDefaultCheckInterval = 1 * time.Hour
 
 type Client struct {
 	Logger         zerolog.Logger
-	evHandler      EventHandler
+	evHandler      atomic.Pointer[EventHandler]
 	sessionHandler *SessionHandler
 
 	longPollingConn atomic.Pointer[io.ReadCloser]
@@ -230,9 +230,14 @@ func (c *Client) getSessionHandler() *SessionHandler {
 // SetEventHandler sets the global event handler for all received data.
 // The method is called synchronously and must not make any outgoing requests or otherwise block for too long.
 func (c *Client) SetEventHandler(eventHandler EventHandler) {
-	if c != nil {
-		c.evHandler = eventHandler
+	if c == nil {
+		return
 	}
+	if eventHandler == nil {
+		c.evHandler.Store(nil)
+		return
+	}
+	c.evHandler.Store(&eventHandler)
 }
 
 func (c *Client) SetPingInterval(interval time.Duration) {
@@ -429,8 +434,8 @@ func (c *Client) Reconnect(ctx context.Context) error {
 }
 
 func (c *Client) triggerEvent(evt any) {
-	if c.evHandler != nil {
-		c.evHandler(evt)
+	if handler := c.evHandler.Load(); handler != nil {
+		(*handler)(evt)
 	}
 }
 
