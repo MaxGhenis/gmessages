@@ -1,0 +1,48 @@
+name: Fork tests (temporary)
+on: push
+env:
+  GOTOOLCHAIN: local
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: Install libolm
+        run: sudo apt-get install -y libolm-dev libolm3
+      - name: Build and vet
+        run: go build ./... && go vet ./pkg/libgm/...
+      - name: Tests
+        run: go test -count=1 ./pkg/libgm/...
+      - name: Race tests
+        run: go test -race -count=1 ./pkg/libgm/...
+      - name: New tests ten more times
+        run: go test -race -count=10 -run 'EarlyPing|PingsEarly|KeepTheSchedule|ReplacedCookies|TestSetEventHandler' -v ./pkg/libgm/ > new.log 2>&1; rc=$?; grep -cE -- '--- PASS' new.log; grep -E -- '--- FAIL|_test.go|DATA RACE' new.log | head -20; exit $rc
+        shell: bash {0}
+      - name: Each safeguard removed (the named test must fail)
+        run: |
+          probe() {
+            local name=$1 test=$2
+            python3 .github/probes/break.py "$name" || { echo "PROBE $name NOT APPLIED"; return 1; }
+            local rc=0
+            go test -race -count=1 -run "^$test\$" ./pkg/libgm/ > "$name.log" 2>&1 || rc=$?
+            git checkout -q HEAD -- pkg
+            if [ $rc = 0 ]; then echo "PROBE $name: $test PASSED on broken code"; return 1; fi
+            grep -qE -- "--- FAIL: $test|DATA RACE" "$name.log" || { cat "$name.log"; echo "PROBE $name: failed for another reason"; return 1; }
+            echo "PROBE $name: $test failed as expected"; grep -m4 -E 'early_ping_test.go:|DATA RACE' "$name.log" || true
+          }
+          bad=0
+          probe never-pings TestUnauthorizedAckPingsEarly || bad=1
+          probe no-delay TestLogoutArrivesBeforeTheEarlyPing || bad=1
+          probe any-error TestOtherAckResultsKeepTheSchedule || bad=1
+          probe ack-reports TestReplacedCookiesAreNotReported || bad=1
+          probe wakes-for-nothing TestSkippedEarlyPingKeepsTheSchedule || bad=1
+          probe pings-in-recovery TestNoEarlyPingDuringRecovery || bad=1
+          probe nil-keeps-handler TestSetEventHandlerReplacesAndClears || bad=1
+          probe plain-handler TestSetEventHandlerDuringEvents || bad=1
+          exit $bad
