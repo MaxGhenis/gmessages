@@ -37,6 +37,11 @@ const reconnectAfterTimeouts = 3
 // reopening it counts as a gap where events may have been missed.
 const longPollGapCatchUp = 1 * time.Minute
 
+// authCheckDelay is how long checkAuthSoon waits before it pings. When the user
+// unpairs this client, acks can get HTTP 401 before the GaiaLoggedOut arrives, and
+// the logout should be reported first.
+const authCheckDelay = 5 * time.Second
+
 var pingIDCounter atomic.Uint64
 
 // phoneLiveness tracks whether the phone (for this bridge client) is responding
@@ -96,6 +101,12 @@ func (pl *phoneLiveness) shouldMarkNotResponding(alertTimeoutCount int) bool {
 	}
 	pl.notRespondingSent = true
 	return true
+}
+
+func (pl *phoneLiveness) pingedRecently() bool {
+	pl.lock.Lock()
+	defer pl.lock.Unlock()
+	return time.Since(pl.lastPingTime) < minPingInterval
 }
 
 func (pl *phoneLiveness) timeoutCount() int {
@@ -382,6 +393,14 @@ func (dp *dittoPinger) Loop() {
 				dp.log.Debug().Uint64("ping_id", pingID).Msg("Ditto ping wait short-circuited")
 				dp.Ping(pingID, shortPingTimeout, newResetter())
 			}
+		case <-dp.client.authCheck:
+			if dp.recovering.Load() {
+				dp.log.Trace().Msg("Skipping early ditto ping, recovery pings are already in progress")
+			} else {
+				pingID := pingIDCounter.Add(1)
+				dp.log.Debug().Uint64("ping_id", pingID).Msg("An ack got HTTP 401, sending an early ditto ping")
+				dp.Ping(pingID, defaultPingTimeout, newResetter())
+			}
 		case <-time.After(dp.pingInterval):
 			if dp.recovering.Load() {
 				dp.log.Trace().Msg("Skipping normal ditto ping, recovery pings are already in progress")
@@ -398,6 +417,23 @@ func (dp *dittoPinger) Loop() {
 			go dp.client.requestUpdatesAfterGap(dp.log, "no data received recently")
 		}
 	}
+}
+
+// checkAuthSoon asks for an early ping after an ack got HTTP 401, which often means
+// the session's cookies have expired. The ack's own error isn't reported, since the
+// cookies may have been replaced since it was sent. The ping uses the current ones,
+// and reports PingFailed if they are rejected too.
+func (c *Client) checkAuthSoon() {
+	time.AfterFunc(authCheckDelay, func() {
+		// Waking the pinger for a ping it would skip delays its next regular one.
+		if c.phone.pingedRecently() {
+			return
+		}
+		select {
+		case c.authCheck <- struct{}{}:
+		default:
+		}
+	})
 }
 
 // onPhoneActivity is called when data is received from the phone outside of the ditto pings and
