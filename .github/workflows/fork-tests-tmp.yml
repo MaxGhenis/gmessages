@@ -1,0 +1,43 @@
+name: Fork tests (temporary)
+on:
+  push:
+    branches: ["test/gmfork-event-handler"]
+env:
+  GOTOOLCHAIN: local
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: Install libolm
+        run: sudo apt-get install -y libolm-dev libolm3
+      - name: Build and vet
+        run: go build ./... && go vet ./pkg/libgm/...
+      - name: Tests
+        run: go test -count=1 ./pkg/libgm/... && echo "PROBE package PASS"
+      - name: Race tests
+        run: go test -race -count=1 ./pkg/libgm/... && echo "PROBE race PASS"
+      - name: New tests ten more times
+        run: go test -race -count=10 -run TestSetEventHandler ./pkg/libgm/ && echo "PROBE repeat=10 PASS"
+      - name: Broken versions (the new tests must fail)
+        shell: bash {0}
+        run: |
+          bad=0
+          probe() {
+            python3 .github/probes/break.py "$1" || { echo "PROBE $1 NOT-APPLIED"; bad=1; return; }
+            go vet ./pkg/libgm/ || { echo "PROBE $1 DOES-NOT-COMPILE"; bad=1; git checkout -q HEAD -- pkg; return; }
+            if go test -race -count=1 -run "^$2\$" ./pkg/libgm/ > out.log 2>&1; then echo "PROBE $1 MISSED by $2"; bad=1
+            else echo "PROBE $1 caught by $2: $(grep -m1 -E 'swap_test.go:|DATA RACE' out.log)"; fi
+            git checkout -q HEAD -- pkg
+          }
+          probe plain-handler TestSetEventHandlerDuringEvents
+          probe nil-keeps-handler TestSetEventHandlerReplacesAndClears
+          probe one-event-only TestSetEventHandlerReplacesAndClears
+          probe clears-before-replacing TestSetEventHandlerDuringEvents
+          probe keeps-the-first-handler TestSetEventHandlerReplacesAndClears
+          probe puts-the-old-handler-back TestSetEventHandlerFromTheHandler
+          exit $bad
