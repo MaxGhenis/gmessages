@@ -1,0 +1,48 @@
+name: Fork tests (temporary)
+on: push
+env:
+  GOTOOLCHAIN: local
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: Install libolm
+        run: sudo apt-get install -y libolm-dev libolm3
+      - name: Build and vet
+        run: go build ./... && go vet ./pkg/libgm/...
+      - name: Tests
+        run: go test -count=1 ./pkg/libgm/...
+      - name: Race tests
+        run: go test -race -count=1 ./pkg/libgm/...
+      - name: New tests ten more times
+        run: go test -race -count=10 -run 'AuthExpired|TestSetEventHandlerDuringEvents' ./pkg/libgm/
+      - name: Each safeguard removed (the named test must fail)
+        run: |
+          probe() {
+            local name=$1 test=$2
+            if go test -race -count=1 -run "^$test\$" ./pkg/libgm/ > "$name.log" 2>&1; then
+              echo "PROBE $name: $test PASSED on broken code"; git checkout -q -- pkg; return 1
+            fi
+            git checkout -q HEAD -- pkg
+            grep -qE -- "--- FAIL: $test|DATA RACE|nil pointer" "$name.log" || { cat "$name.log"; echo "PROBE $name: failed for another reason"; return 1; }
+            echo "PROBE $name: $test failed as expected"; grep -m3 -E 'ack_auth_expired_test.go:|DATA RACE|nil pointer' "$name.log" || true
+          }
+          python3 .github/probes/break.py no-grace
+          probe no-grace TestAckAuthExpiredGoesByTimeNotAttempts
+          python3 .github/probes/break.py no-grace
+          probe no-grace-logout TestGaiaLoggedOutArrivesBeforeAuthExpired
+          python3 .github/probes/break.py no-restart
+          probe no-restart TestAckLoopReportsAuthExpired
+          python3 .github/probes/break.py no-reset-on-start
+          probe no-reset-on-start TestAckAuthExpiredStartsOverAfterDisconnect
+          python3 .github/probes/break.py never-reports
+          probe never-reports TestAckLoopReportsAuthExpired
+          git checkout -q 3dfde3a305a63501a749b7f7fe5febacdc9f850d -- pkg/libgm/client.go
+          probe plain-handler TestSetEventHandlerDuringEvents
